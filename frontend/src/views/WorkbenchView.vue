@@ -25,7 +25,7 @@
     <div class="table-scroll"><table class="data-table">
       <thead><tr>
         <th v-for="column in meta.fields" :key="column">{{ column }}</th>
-        <th>当前状态</th><th v-if="linkedStatusCol">关联状态</th><th>可执行动作</th>
+        <th>当前状态</th><th v-if="linkedStatusCol">关联状态</th><th v-if="supportsMentorship">受理与师承判定</th><th>可执行动作</th>
       </tr></thead>
       <tbody>
         <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
@@ -40,13 +40,43 @@
             <span v-if="linkedStatusText(row)" class="status-badge" :class="statusClass(linkedStatusText(row) || '')">{{ linkedStatusText(row) }}</span>
             <span v-else class="no-link-status">—</span>
           </td>
+          <td v-if="supportsMentorship" class="acceptance-cell">
+            <template v-if="row['受理编号']">
+              <button class="link acceptance-no" type="button" :data-testid="`acceptance-${row.id}`" @click="openAcceptance(row)">{{ row['受理编号'] }}</button>
+              <span v-if="rowVerdict(row)" class="verdict-tag" :class="`verdict-${rowVerdict(row)!.结果}`">{{ verdictLabel(rowVerdict(row)!.结果) }}</span>
+              <span v-if="row['退办依据']" class="verdict-basis">{{ row['退办依据'] }}</span>
+            </template>
+            <span v-else class="no-link-status">—</span>
+          </td>
           <td class="row-actions">
             <button v-for="action in meta.actions" :key="action" class="link" type="button" :data-testid="`action-${row.id}-${action}`" @click="runAction(action, row)">{{ action }}</button>
           </td>
         </tr>
-        <tr v-if="!rows.length"><td :colspan="meta.fields.length + (linkedStatusCol ? 3 : 2)" class="empty-state">暂无{{ meta.name }}数据，可先登记{{ meta.entity }}</td></tr>
+        <tr v-if="!rows.length"><td :colspan="meta.fields.length + (linkedStatusCol ? 3 : 2) + (supportsMentorship ? 1 : 0)" class="empty-state">暂无{{ meta.name }}数据，可先登记{{ meta.entity }}</td></tr>
       </tbody>
     </table></div>
+    <div v-if="showAcceptance" class="modal-backdrop" data-testid="acceptance-modal">
+      <div class="modal">
+        <h3>受理凭据 · {{ acceptanceDetail?.受理编号 }}</h3>
+        <p class="acceptance-meta">
+          <span>来源工作台：{{ acceptanceWorkbenchName }}</span>
+          <span>当前状态：{{ acceptanceDetail?.状态 }}</span>
+          <span v-if="acceptanceDetail?.谱系ID !== null && acceptanceDetail?.谱系ID !== undefined">承接谱系ID：{{ acceptanceDetail?.谱系ID }}</span>
+          <span v-if="acceptanceDetail?.工坊ID !== null && acceptanceDetail?.工坊ID !== undefined">关联工坊ID：{{ acceptanceDetail?.工坊ID }}</span>
+        </p>
+        <p v-if="acceptanceDetail?.最近判定" class="acceptance-meta">
+          <span>最近判定：{{ verdictLabel(acceptanceDetail.最近判定.结果) }}</span>
+          <span v-if="acceptanceDetail.最近判定.退办依据" class="verdict-basis">退办依据：{{ acceptanceDetail.最近判定.退办依据 }}</span>
+        </p>
+        <p v-if="acceptanceError" class="error-text">{{ acceptanceError }}</p>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="loadAcceptance">刷新原受理</button>
+          <button class="btn primary" type="button" data-testid="confirm-acceptance" :disabled="acceptanceBusy" @click="confirmAcceptance">确认回执</button>
+          <button class="btn" type="button" data-testid="return-acceptance" :disabled="acceptanceBusy" @click="returnAcceptance">退办</button>
+          <button class="btn" type="button" @click="showAcceptance = false">关闭</button>
+        </div>
+      </div>
+    </div>
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
@@ -74,7 +104,8 @@
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { createEntry, downloadEntries, listEntries, moduleMeta, runAction as applyAction } from '@/api/backend-service'
-import type { EntryRow } from '@/data/types'
+import { request } from '@/api/client'
+import type { Acceptance, EntryRow, MentorshipVerdict } from '@/data/types'
 const CROSS_REF_MAP: Record<string, { field: string; idField: string; targetModule: string }[]> = {
   workshop:[],lineage:[{field:'师承关系',idField:'workshop_id',targetModule:'workshop'}],technique:[],
   apprentice:[{field:'指导师傅',idField:'lineage_id',targetModule:'lineage'},{field:'所学技艺',idField:'technique_id',targetModule:'technique'}],
@@ -109,6 +140,70 @@ const linkedStatusCache = ref<Record<string, Record<number, string>>>({})
 const crossRefs = computed(() => CROSS_REF_MAP[props.moduleKey] ?? [])
 const crossModules = computed(() => CROSS_MODULE_LINKS[props.moduleKey] ?? [])
 const linkedStatusCol = computed(() => crossRefs.value.length > 0)
+// 谱系脉络与授徒记录共用师承判定，工作台展示并可按原受理编号找回。
+const supportsMentorship = computed(() => ['lineage', 'apprentice'].includes(props.moduleKey))
+const showAcceptance = ref(false)
+const acceptanceDetail = ref<Acceptance | null>(null)
+const acceptanceNo = ref('')
+const acceptanceError = ref('')
+const acceptanceBusy = ref(false)
+const acceptanceWorkbenchName = computed(() => {
+  const bench = acceptanceDetail.value?.工作台
+  return bench === 'lineage' ? '谱系脉络' : bench === 'apprentice' ? '授徒记录' : bench ?? '—'
+})
+function verdictLabel(result: string): string {
+  return result === 'accept' ? '师承成立' : result === 'stale' ? '凭据失效' : '资格阻断'
+}
+function rowVerdict(row: EntryRow): MentorshipVerdict | null {
+  const verdict = row['师承判定']
+  return verdict && typeof verdict === 'object' ? (verdict as MentorshipVerdict) : null
+}
+async function fetchAcceptance(no: string): Promise<Acceptance> {
+  const response = await request(`/api/mentorship/acceptances/${encodeURIComponent(no)}`)
+  if (!response.ok) throw new Error(`受理编号 ${no} 未找回`)
+  const payload = await response.json()
+  return payload.acceptance as Acceptance
+}
+async function openAcceptance(row: EntryRow) {
+  const no = String(row['受理编号'] ?? '')
+  if (!no) return
+  acceptanceNo.value = no
+  acceptanceError.value = ''
+  showAcceptance.value = true
+  await loadAcceptance()
+}
+async function loadAcceptance() {
+  if (!acceptanceNo.value) return
+  acceptanceError.value = ''
+  try { acceptanceDetail.value = await fetchAcceptance(acceptanceNo.value) }
+  catch (error) { acceptanceError.value = error instanceof Error ? error.message : '受理凭据读取失败' }
+}
+async function acceptanceAction(path: string, body: Record<string, unknown>) {
+  acceptanceBusy.value = true
+  acceptanceError.value = ''
+  try {
+    const response = await request(path, { method: 'POST', body: JSON.stringify(body) })
+    const result = await response.json()
+    if (!result.ok) throw new Error(result.message)
+    acceptanceDetail.value = result.acceptance as Acceptance
+    await reload()
+  } catch (error) {
+    acceptanceError.value = error instanceof Error ? error.message : '受理操作失败'
+    await loadAcceptance()
+  } finally {
+    acceptanceBusy.value = false
+  }
+}
+function confirmAcceptance() {
+  return acceptanceAction('/api/mentorship/acceptances/confirm', {
+    acceptance_no: acceptanceNo.value, workbench: props.moduleKey,
+  })
+}
+function returnAcceptance() {
+  return acceptanceAction('/api/mentorship/acceptances/return', {
+    acceptance_no: acceptanceNo.value, allow_confirmed: true,
+  })
+}
 function crossRefIdField(displayField: string): string { const r = crossRefs.value.find((r) => r.field === displayField); return r?.idField ?? '' }
 function crossRefTarget(displayField: string): string { const r = crossRefs.value.find((r) => r.field === displayField); return r?.targetModule ?? '' }
 function isCrossRef(field: string): boolean { return crossRefs.value.some((r) => r.field === field) }
@@ -163,4 +258,12 @@ onMounted(reload)
 .status-draft{background:#e3f2fd;color:#1565c0}
 .status-fail{background:#ffebee;color:#b71c1c}
 .no-link-status{color:var(--color-text-disabled,#ccc)}
+.acceptance-cell{display:flex;flex-direction:column;gap:2px;font-size:.82rem}
+.acceptance-no{font-family:monospace;align-self:flex-start}
+.verdict-tag{display:inline-block;padding:0 6px;border-radius:8px;font-size:.75rem}
+.verdict-accept{background:#e6f7e6;color:#2e7d32}
+.verdict-blocked{background:#fff3e0;color:#e65100}
+.verdict-stale{background:#fce4ec;color:#c62828}
+.verdict-basis{color:#c62828;font-size:.78rem}
+.acceptance-meta{display:flex;flex-wrap:wrap;gap:12px;font-size:.85rem;color:var(--color-text-secondary,#555)}
 </style>

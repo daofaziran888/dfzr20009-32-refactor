@@ -75,3 +75,23 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 师承判定与受理凭据
+
+谱系脉络与授徒记录共用 `app/services/mentorship.py` 的师承判定，判定只认实际关联 ID
+与状态，各自在记录上留下 `师承判定` / `受理编号` / `退办依据`。受理凭据由
+`app/services/acceptance.py` 保管，按原受理编号公开找回：
+
+| 接口 | 用途 |
+| --- | --- |
+| `POST /api/mentorship/preview` | 预看：返回本工作台的师承判定与快照指纹 |
+| `POST /api/mentorship/accept` | 按预看受理发号，同一记录同一动作只发一次 |
+| `GET /api/mentorship/acceptances/{no}` | 按原号找回，并显示来源工作台 |
+| `POST /api/mentorship/acceptances/confirm` | 确认回执；资格撤回则结束待确认并给退办依据 |
+| `POST /api/mentorship/acceptances/return` | 资格撤回时结束待确认并给出退办依据 |
+| `POST /api/mentorship/acceptances/retry` | 授徒被阻断时按原受理改选可用分脉，原号不变 |
+| `POST /api/mentorship/acceptances/handoff` | 把受理交接到实际承接分脉，原号不变 |
+| `POST /api/mentorship/acceptances/verify` | 核对两张凭据分别来自哪个工作台、是否同链 |
+
+受理与业务记录在同一事务内写入；撤回后旧预看不能建立新的师承关系。谱系脉络新增
+`退办记录` 动作与 `已退办` 状态；既有登记字段、错误文案与成功状态保持不变。

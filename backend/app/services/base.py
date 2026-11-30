@@ -15,6 +15,8 @@ class BaseModuleService:
     ACTION_RULES: dict[str, str] = {}
     NEGATIVE_ACTIONS: list[str] = []
     ACTION_HOLD = None
+    # 终态：撤回、退办都不再算待处理；确认成功另有判断。
+    TERMINAL_STATUSES: set[str] = {"已撤回"}
 
     def list_entries(
         self,
@@ -84,7 +86,7 @@ class BaseModuleService:
                    for row in store.rows(hold['source'])):
                 return None, hold['message']
         entry["status"] = target
-        entry["pending"] = target not in ("已确认", self.STATUS_ORDER[-1])
+        entry["pending"] = target not in ({"已确认", self.STATUS_ORDER[-1]} | self.TERMINAL_STATUSES)
         entry["abnormal"] = action in self.NEGATIVE_ACTIONS
         return entry, f"{self.ENTITY}已{action}"
 

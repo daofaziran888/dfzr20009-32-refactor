@@ -9,6 +9,9 @@ import sqlite3
 
 from app.seed import SEED_ROWS
 
+# 受理凭据存入独立的保留模块，复用同一套事务与快照读法，但不计入业务模块清单。
+ACCEPTANCE_MODULE = "__acceptances__"
+
 
 class Store:
     def __init__(self):
@@ -24,24 +27,28 @@ class Store:
                 [
                     (name, json.dumps(rows, ensure_ascii=False))
                     for name, rows in SEED_ROWS.items()
-                ],
+                ]
+                + [(ACCEPTANCE_MODULE, "[]")],
             )
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
 
     @contextmanager
-    def edit(self, module):
+    def edit(self, module, *extra_modules):
+        """写事务：一次锁定主模块及其关联模块，保证受理凭据与业务状态同进同退。"""
+        modules = tuple(dict.fromkeys((module, *extra_modules)))
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            records = {name: self.read(db, name) for name in modules}
+            token = self.active.set((db, records))
             try:
-                yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                yield records[module]
+                for name in modules:
+                    db.execute(
+                        "UPDATE modules SET records=? WHERE name=?",
+                        (json.dumps(records[name], ensure_ascii=False), name),
+                    )
             finally:
                 self.active.reset(token)
 
@@ -58,8 +65,8 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, records = active
+            return records[module] if module in records else self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
@@ -80,12 +87,18 @@ class Store:
         """检查跨模块记录是否存在。"""
         return any(row.get(field) == value for row in self.rows(module))
 
+    def acceptances(self) -> list[dict]:
+        """受理凭据与预看凭据的原始记录，供事务内读取和修改。"""
+        return self.rows(ACCEPTANCE_MODULE)
+
     def overview(self):
         with closing(self.connect()) as db:
             modules = []
             for key, encoded in db.execute(
                 "SELECT name, records FROM modules ORDER BY name"
             ):
+                if key == ACCEPTANCE_MODULE:
+                    continue
                 rows = json.loads(encoded)
                 modules.append(
                     dict(
